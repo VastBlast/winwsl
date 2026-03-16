@@ -20,6 +20,7 @@ export interface ProjectFingerprint {
 }
 
 export interface ProjectContext {
+    expectsEmptyInstall: boolean;
     fingerprint: ProjectFingerprint;
     installInputsMatchLockfile: boolean;
     rootDir: string;

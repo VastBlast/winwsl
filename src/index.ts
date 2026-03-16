@@ -3,11 +3,15 @@
 import { createRequire } from "node:module";
 
 import { formatError, createLogger } from "./logger.js";
-import { stampActiveNodeModules, switchNodeModules } from "./node-modules.js";
 import {
+    markActiveNodeModulesStateStale,
+    syncActiveNodeModulesState,
+    switchNodeModules,
+} from "./node-modules.js";
+import {
+    getPostNpmStateAction,
     isInstallLikeCommand,
     runNpm,
-    shouldStampAfterNpmCommand,
 } from "./npm.js";
 import { loadProjectContext } from "./project.js";
 
@@ -91,7 +95,7 @@ function getVersion(): string {
 async function main(): Promise<number> {
     const parsedArgs = parseCliArgs(process.argv.slice(2));
     const isForwardedInstallCommand = isInstallLikeCommand(parsedArgs.forwardedArgs);
-    const shouldStampForwardedCommand = shouldStampAfterNpmCommand(
+    const postNpmStateAction = getPostNpmStateAction(
         parsedArgs.forwardedArgs,
     );
 
@@ -125,7 +129,17 @@ async function main(): Promise<number> {
         }
 
         project = await loadProjectContext(rootDir);
-        await stampActiveNodeModules(rootDir, switchResult.currentEnv, project);
+        const syncedState = await syncActiveNodeModulesState(
+            rootDir,
+            switchResult.currentEnv,
+            project,
+        );
+
+        if (!syncedState) {
+            logger.verbose(
+                `The refreshed ${switchResult.currentEnv} tree could not be proven to match the current lockfile, so saved sync state was left non-current.`,
+            );
+        }
     }
 
     if (parsedArgs.forwardedArgs.length === 0) {
@@ -134,12 +148,37 @@ async function main(): Promise<number> {
 
     const forwardedExitCode = await runNpm(parsedArgs.forwardedArgs, logger);
 
-    if (forwardedExitCode !== 0 || !shouldStampForwardedCommand) {
+    if (forwardedExitCode !== 0 || postNpmStateAction === "ignore") {
         return forwardedExitCode;
     }
 
     project = await loadProjectContext(rootDir);
-    await stampActiveNodeModules(rootDir, switchResult.currentEnv, project);
+
+    if (postNpmStateAction === "stale") {
+        await markActiveNodeModulesStateStale(
+            rootDir,
+            switchResult.currentEnv,
+            project,
+        );
+
+        logger.verbose(
+            `The npm command may have left ${switchResult.currentEnv} modules out of sync with the full lockfile, so saved sync state was marked non-current.`,
+        );
+
+        return forwardedExitCode;
+    }
+
+    const syncedState = await syncActiveNodeModulesState(
+        rootDir,
+        switchResult.currentEnv,
+        project,
+    );
+
+    if (!syncedState) {
+        logger.verbose(
+            `The npm command changed ${switchResult.currentEnv} modules in a way that could not be proven to match the current lockfile, so saved sync state was left non-current.`,
+        );
+    }
 
     return forwardedExitCode;
 }

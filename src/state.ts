@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { STATE_MARKER_NAME } from "./constants.js";
@@ -6,6 +6,7 @@ import { isMissingPathError, isPlainObject } from "./helpers.js";
 import type {
     EnvName,
     ManagedTreeSyncStatus,
+    ProjectFingerprint,
     ProjectContext,
 } from "./types.js";
 
@@ -60,10 +61,18 @@ export async function writeManagedTreeState(
     envName: EnvName,
     project: ProjectContext,
 ): Promise<void> {
+    await writeManagedTreeStateSnapshot(dirPath, envName, project.fingerprint);
+}
+
+export async function writeManagedTreeStateSnapshot(
+    dirPath: string,
+    envName: EnvName,
+    fingerprint: ProjectFingerprint,
+): Promise<void> {
     const state: ManagedTreeState = {
         env: envName,
-        installInputsHash: project.fingerprint.installInputsHash,
-        lockfileHash: project.fingerprint.lockfileHash,
+        installInputsHash: fingerprint.installInputsHash,
+        lockfileHash: fingerprint.lockfileHash,
         version: STATE_VERSION,
     };
 
@@ -73,6 +82,16 @@ export async function writeManagedTreeState(
         `${JSON.stringify(state, null, 2)}\n`,
         "utf8",
     );
+}
+
+export async function clearManagedTreeState(dirPath: string): Promise<void> {
+    try {
+        await rm(getStatePath(dirPath), { force: true });
+    } catch (error) {
+        if (!isMissingPathError(error)) {
+            throw error;
+        }
+    }
 }
 
 export async function getManagedTreeSyncStatus(

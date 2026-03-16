@@ -56,6 +56,27 @@ async function readJsonObject(
     return parsedValue;
 }
 
+async function readOptionalJsonObject(filePath: string): Promise<JsonObject | null> {
+    let rawValue: string;
+
+    try {
+        rawValue = await readFile(filePath, "utf8");
+    } catch (error) {
+        if (isMissingPathError(error)) {
+            return null;
+        }
+
+        throw error;
+    }
+
+    try {
+        const parsedValue: unknown = JSON.parse(rawValue);
+        return isPlainObject(parsedValue) ? parsedValue : null;
+    } catch {
+        return null;
+    }
+}
+
 function normalizeForHash(value: unknown): unknown {
     if (Array.isArray(value)) {
         return value.map((entry) => normalizeForHash(entry));
@@ -108,19 +129,31 @@ function getInstallRelevantLockfileData(packageLock: JsonObject): JsonObject {
     const packages: JsonObject = {};
 
     for (const [packagePath, packageData] of Object.entries(packageLock.packages)) {
+        if (packagePath === "") {
+            continue;
+        }
+
         if (!isPlainObject(packageData)) {
             packages[packagePath] = packageData;
             continue;
         }
 
-        packages[packagePath] =
-            packagePath === ""
-                ? getInstallRelevantPackageJsonFields(packageData)
-                : packageData;
+        packages[packagePath] = packageData;
     }
 
     lockfileData.packages = packages;
     return lockfileData;
+}
+
+function isLockfileDataEffectivelyEmpty(lockfileData: JsonObject): boolean {
+    const dependencies = isPlainObject(lockfileData.dependencies)
+        ? Object.keys(lockfileData.dependencies)
+        : [];
+    const packages = isPlainObject(lockfileData.packages)
+        ? Object.keys(lockfileData.packages)
+        : [];
+
+    return dependencies.length === 0 && packages.length === 0;
 }
 
 function getRootPackageLockEntry(packageLock: JsonObject): JsonObject | null {
@@ -216,6 +249,7 @@ export async function loadProjectContext(rootDir: string): Promise<ProjectContex
     const rootLockfileInputs = getRootPackageLockEntry(packageLock);
 
     return {
+        expectsEmptyInstall: isLockfileDataEffectivelyEmpty(lockfileData),
         fingerprint: {
             installInputsHash,
             lockfileHash: hashJson(lockfileData),
@@ -226,4 +260,18 @@ export async function loadProjectContext(rootDir: string): Promise<ProjectContex
                 hashJson(getInstallRelevantPackageJsonFields(rootLockfileInputs)),
         rootDir,
     };
+}
+
+export async function loadInstalledTreeLockfileHash(
+    rootDir: string,
+): Promise<string | null> {
+    const installedLockfile = await readOptionalJsonObject(
+        path.join(rootDir, "node_modules", ".package-lock.json"),
+    );
+
+    if (installedLockfile === null) {
+        return null;
+    }
+
+    return hashJson(getInstallRelevantLockfileData(installedLockfile));
 }

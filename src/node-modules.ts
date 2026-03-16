@@ -24,17 +24,21 @@ import { first, getErrorCode, isMissingPathError } from "./helpers.js";
 import type { Logger } from "./logger.js";
 import { detectCurrentEnv, getOppositeEnv, normalizeEnvName } from "./runtime.js";
 import {
+    clearManagedTreeState,
     getManagedTreeSyncStatus,
     writeManagedTreeState,
+    writeManagedTreeStateSnapshot,
 } from "./state.js";
 import type {
     DetectedStoredEnv,
     EnvName,
+    ProjectFingerprint,
     ProjectContext,
     PathKind,
     SwitchResult,
     TransferCounts,
 } from "./types.js";
+import { loadInstalledTreeLockfileHash } from "./project.js";
 
 interface SwitchContext {
     activeDirPath: string;
@@ -60,6 +64,16 @@ function getMarkerPath(dirPath: string): string {
 
 function getStagingDir(dirPath: string): string {
     return `${dirPath}${STAGING_SUFFIX}`;
+}
+
+function createManagedTreeFingerprint(
+    project: ProjectContext,
+    lockfileHash: string,
+): ProjectFingerprint {
+    return {
+        installInputsHash: project.fingerprint.installInputsHash,
+        lockfileHash,
+    };
 }
 
 function formatPath(context: SwitchContext, targetPath: string): string {
@@ -372,14 +386,40 @@ async function validateCacheForRestore(
     context: SwitchContext,
     cacheDirPath: string,
     expectedEnv: EnvName,
+    project: ProjectContext,
 ): Promise<boolean> {
     const cacheLabel = path.basename(cacheDirPath);
 
     if (await isDirectoryEffectivelyEmpty(cacheDirPath)) {
+        const cacheSyncStatus = await getManagedTreeSyncStatus(
+            cacheDirPath,
+            expectedEnv,
+            project,
+        );
+
+        if (project.expectsEmptyInstall && cacheSyncStatus !== "unknown") {
+            context.logger.verbose(
+                `${cacheLabel} is an effectively empty managed ${expectedEnv} cache, so it can still be restored.`,
+            );
+            return true;
+        }
+
         context.logger.verbose(
             `${cacheLabel} is empty or only has metadata, so it will be ignored.`,
         );
         await removeDirBestEffort(cacheDirPath);
+        return false;
+    }
+
+    const brokenBinSymlinkPath = await findBrokenBinSymlink(cacheDirPath);
+
+    if (brokenBinSymlinkPath !== null) {
+        context.logger.verbose(
+            `${cacheLabel} has a broken symlink at ${formatPath(
+                context,
+                brokenBinSymlinkPath,
+            )}, so it will be ignored.`,
+        );
         return false;
     }
 
@@ -398,10 +438,16 @@ async function canRestoreCache(
     context: SwitchContext,
     cacheDirPath: string,
     expectedEnv: EnvName,
+    project: ProjectContext,
 ): Promise<boolean> {
     return (
         (await isDirectoryPath(cacheDirPath)) &&
-        (await validateCacheForRestore(context, cacheDirPath, expectedEnv))
+        (await validateCacheForRestore(
+            context,
+            cacheDirPath,
+            expectedEnv,
+            project,
+        ))
     );
 }
 
@@ -646,7 +692,111 @@ async function restoreCachedNodeModules(
     }
 }
 
-export async function stampActiveNodeModules(
+async function prepareActiveDirForFreshInstall(
+    context: SwitchContext,
+    reason: string,
+): Promise<void> {
+    context.logger.verbose(reason);
+
+    const activeDirKind = await getPathKind(context.activeDirPath);
+
+    if (activeDirKind === "directory") {
+        const activeClearFailures = await clearDirectoryContentsBestEffort(
+            context.activeDirPath,
+        );
+
+        logFirstFailedPath(
+            context,
+            activeClearFailures,
+            `Could not fully clear ${ACTIVE_DIR_NAME} before a fresh install. First locked path:`,
+        );
+    }
+
+    await writeMarkerEnv(context.activeDirPath, context.currentEnv);
+    context.logger.verbose(
+        `Left ${ACTIVE_DIR_NAME} ready for a fresh ${context.currentEnv} install.`,
+    );
+}
+
+async function restoreCurrentCacheAndCheck(
+    context: SwitchContext,
+    project: ProjectContext,
+): Promise<SwitchResult> {
+    await restoreCachedNodeModules(
+        context,
+        context.currentCacheDirPath,
+        context.activeDirPath,
+        context.currentEnv,
+    );
+
+    context.logger.verbose(
+        `Restored ${context.currentEnv} modules into ${ACTIVE_DIR_NAME}.`,
+    );
+
+    const needsInstall = await isCurrentTreeOutOfDate(
+        context,
+        project,
+        context.activeDirPath,
+    );
+
+    if (needsInstall) {
+        logOutOfDateTree(context, project, context.activeDirPath);
+    }
+
+    return { currentEnv: context.currentEnv, needsInstall };
+}
+
+export async function syncActiveNodeModulesState(
+    rootDir: string,
+    envName: EnvName,
+    project: ProjectContext,
+): Promise<boolean> {
+    const activeDirPath = getActiveDir(rootDir);
+
+    await writeMarkerEnv(activeDirPath, envName);
+
+    async function writeStateFingerprint(
+        lockfileHash: string,
+    ): Promise<boolean> {
+        await writeManagedTreeStateSnapshot(
+            activeDirPath,
+            envName,
+            createManagedTreeFingerprint(project, lockfileHash),
+        );
+
+        return false;
+    }
+
+    if (!project.installInputsMatchLockfile) {
+        return await writeStateFingerprint(
+            `stale:${project.fingerprint.lockfileHash}`,
+        );
+    }
+
+    const installedTreeLockfileHash = await loadInstalledTreeLockfileHash(rootDir);
+
+    if (installedTreeLockfileHash === project.fingerprint.lockfileHash) {
+        await writeManagedTreeState(activeDirPath, envName, project);
+        return true;
+    }
+
+    if (installedTreeLockfileHash !== null) {
+        return await writeStateFingerprint(installedTreeLockfileHash);
+    }
+
+    if (
+        project.expectsEmptyInstall &&
+        (await isDirectoryEffectivelyEmpty(activeDirPath))
+    ) {
+        await writeManagedTreeState(activeDirPath, envName, project);
+        return true;
+    }
+
+    await clearManagedTreeState(activeDirPath);
+    return false;
+}
+
+export async function markActiveNodeModulesStateStale(
     rootDir: string,
     envName: EnvName,
     project: ProjectContext,
@@ -654,7 +804,14 @@ export async function stampActiveNodeModules(
     const activeDirPath = getActiveDir(rootDir);
 
     await writeMarkerEnv(activeDirPath, envName);
-    await writeManagedTreeState(activeDirPath, envName, project);
+    await writeManagedTreeStateSnapshot(
+        activeDirPath,
+        envName,
+        createManagedTreeFingerprint(
+            project,
+            `stale:${project.fingerprint.lockfileHash}`,
+        ),
+    );
 }
 
 export async function switchNodeModules(
@@ -708,29 +865,15 @@ export async function switchNodeModules(
     if (activeDirKind === "missing") {
         logger.verbose(`Active folder ${formatPath(context, context.activeDirPath)} does not exist.`);
 
-        if (await canRestoreCache(context, context.currentCacheDirPath, currentEnv)) {
-            await restoreCachedNodeModules(
+        if (
+            await canRestoreCache(
                 context,
                 context.currentCacheDirPath,
-                context.activeDirPath,
                 currentEnv,
-            );
-
-            logger.verbose(
-                `Restored ${path.basename(context.currentCacheDirPath)} into ${ACTIVE_DIR_NAME}.`,
-            );
-
-            const needsInstall = await isCurrentTreeOutOfDate(
-                context,
                 project,
-                context.activeDirPath,
-            );
-
-            if (needsInstall) {
-                logOutOfDateTree(context, project, context.activeDirPath);
-            }
-
-            return { currentEnv, needsInstall };
+            )
+        ) {
+            return await restoreCurrentCacheAndCheck(context, project);
         }
 
         logger.verbose(
@@ -770,6 +913,7 @@ export async function switchNodeModules(
                 context,
                 context.currentCacheDirPath,
                 currentEnv,
+                project,
             ))
         ) {
             if (activeDirIsEmpty) {
@@ -785,28 +929,7 @@ export async function switchNodeModules(
                 );
             }
 
-            await restoreCachedNodeModules(
-                context,
-                context.currentCacheDirPath,
-                context.activeDirPath,
-                currentEnv,
-            );
-
-            logger.verbose(
-                `Restored ${currentEnv} modules into ${ACTIVE_DIR_NAME}.`,
-            );
-
-            const needsInstall = await isCurrentTreeOutOfDate(
-                context,
-                project,
-                context.activeDirPath,
-            );
-
-            if (needsInstall) {
-                logOutOfDateTree(context, project, context.activeDirPath);
-            }
-
-            return { currentEnv, needsInstall };
+            return await restoreCurrentCacheAndCheck(context, project);
         }
 
         if (activeState.source !== "marker") {
@@ -820,7 +943,10 @@ export async function switchNodeModules(
         }
 
         if (activeDirIsEmpty) {
-            if (activeTreeSyncStatus === "current") {
+            if (
+                project.expectsEmptyInstall &&
+                activeTreeSyncStatus === "current"
+            ) {
                 logger.verbose(
                     `${ACTIVE_DIR_NAME} matches ${currentEnv} and its saved dependency state is current.`,
                 );
@@ -863,69 +989,26 @@ export async function switchNodeModules(
     }
 
     if (activeState.env === null) {
-        const hasCurrentCache = await isDirectoryPath(context.currentCacheDirPath);
-        const activeDirIsEmpty = await isDirectoryEffectivelyEmpty(
-            context.activeDirPath,
-        );
-
         if (
-            hasCurrentCache &&
-            activeDirIsEmpty &&
-            (await validateCacheForRestore(
+            await canRestoreCache(
                 context,
                 context.currentCacheDirPath,
                 currentEnv,
-            ))
+                project,
+            )
         ) {
             logger.verbose(
-                `${ACTIVE_DIR_NAME} has no reliable environment marker and is effectively empty, so the ${currentEnv} cache will be restored.`,
+                `${ACTIVE_DIR_NAME} has no reliable environment marker, so the ${currentEnv} cache will be restored instead of trusting the active tree.`,
             );
-
-            await restoreCachedNodeModules(
-                context,
-                context.currentCacheDirPath,
-                context.activeDirPath,
-                currentEnv,
-            );
-
-            logger.verbose(
-                `Restored ${currentEnv} modules into ${ACTIVE_DIR_NAME}.`,
-            );
-
-            const needsInstall = await isCurrentTreeOutOfDate(
-                context,
-                project,
-                context.activeDirPath,
-            );
-
-            if (needsInstall) {
-                logOutOfDateTree(context, project, context.activeDirPath);
-            }
-
-            return { currentEnv, needsInstall };
+            return await restoreCurrentCacheAndCheck(context, project);
         }
 
-        if (hasCurrentCache) {
-            logger.verbose(
-                `${ACTIVE_DIR_NAME} has unknown contents, so it will be kept and marked as ${currentEnv} instead of overwriting it with the ${currentEnv} cache.`,
-            );
-        } else {
-            logger.verbose(
-                `Stamping the current ${ACTIVE_DIR_NAME} folder for ${currentEnv}.`,
-            );
-        }
-
-        await writeMarkerEnv(context.activeDirPath, currentEnv);
-        logger.verbose(
-            `Stamped ${ACTIVE_DIR_NAME} as ${currentEnv}; existing folder had no reliable environment marker.`,
+        await prepareActiveDirForFreshInstall(
+            context,
+            `${ACTIVE_DIR_NAME} has no reliable environment marker, so it will be replaced with a fresh ${currentEnv} install.`,
         );
 
-        if (!project.installInputsMatchLockfile) {
-            logOutOfDateTree(context, project, context.activeDirPath);
-            return { currentEnv, needsInstall: true };
-        }
-
-        return { currentEnv, needsInstall: activeDirIsEmpty && !hasCurrentCache };
+        return { currentEnv, needsInstall: true };
     }
 
     logger.verbose(
@@ -950,55 +1033,21 @@ export async function switchNodeModules(
             context,
             context.currentCacheDirPath,
             currentEnv,
+            project,
         )
     ) {
         logger.verbose(
             `Found ${formatPath(context, context.currentCacheDirPath)} for the current environment.`,
         );
-
-        await restoreCachedNodeModules(
-            context,
-            context.currentCacheDirPath,
-            context.activeDirPath,
-            currentEnv,
-        );
-
-        logger.verbose(`Restored ${currentEnv} modules into ${ACTIVE_DIR_NAME}.`);
-        const needsInstall = await isCurrentTreeOutOfDate(
-            context,
-            project,
-            context.activeDirPath,
-        );
-
-        if (needsInstall) {
-            logOutOfDateTree(context, project, context.activeDirPath);
-        }
-
-        return { currentEnv, needsInstall };
+        return await restoreCurrentCacheAndCheck(context, project);
     }
 
-    logger.verbose(
+    await prepareActiveDirForFreshInstall(
+        context,
         `No ${formatPath(
             context,
             context.currentCacheDirPath,
-        )} cache exists yet, so ${ACTIVE_DIR_NAME} will be prepared for a fresh ${currentEnv} install.`,
-    );
-
-    const activeClearFailures = await clearDirectoryContentsBestEffort(
-        context.activeDirPath,
-    );
-
-    logFirstFailedPath(
-        context,
-        activeClearFailures,
-        `Could not fully clear ${ACTIVE_DIR_NAME} before a fresh install. First locked path:`,
-    );
-
-    await writeMarkerEnv(context.activeDirPath, currentEnv);
-    logger.verbose(
-        `No ${path.basename(
-            context.currentCacheDirPath,
-        )} cache exists yet; left an empty ${ACTIVE_DIR_NAME} ready for ${currentEnv}.`,
+        )} cache exists yet, so ${ACTIVE_DIR_NAME} will be replaced with a fresh ${currentEnv} install.`,
     );
 
     return { currentEnv, needsInstall: true };
