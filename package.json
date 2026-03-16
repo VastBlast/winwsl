@@ -1,6 +1,29 @@
 {
   "name": "winwsl",
   "version": "0.0.1",
+  "description": "Keep separate node_modules trees for Windows and WSL in the same project.",
+  "bin": {
+    "winwsl": "./dist/index.mjs"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "main": "./dist/index.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "author": "VastBlast",
+  "keywords": [
+    "cli",
+    "cross-platform",
+    "native-modules",
+    "node-modules",
+    "npm",
+    "windows",
+    "wsl"
+  ],
   "scripts": {
     "build": "tsdown",
     "lint": "oxlint --type-aware",
