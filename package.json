@@ -1,0 +1,20 @@
+{
+  "name": "winwsl",
+  "version": "0.0.1",
+  "scripts": {
+    "build": "tsdown",
+    "lint": "oxlint --type-aware",
+    "check:types": "tsc --noEmit",
+    "check": "npm run lint && npm run check:types",
+    "prepublishOnly": "npm run check && npm run build"
+  },
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "oxlint": "^1.55.0",
+    "oxlint-tsgolint": "^0.17.0",
+    "tsdown": "^0.21.3",
+    "typescript": "^5.9.3"
+  }
+}
