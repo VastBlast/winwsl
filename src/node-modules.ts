@@ -23,9 +23,14 @@ import {
 import { first, getErrorCode, isMissingPathError } from "./helpers.js";
 import type { Logger } from "./logger.js";
 import { detectCurrentEnv, getOppositeEnv, normalizeEnvName } from "./runtime.js";
+import {
+    getManagedTreeSyncStatus,
+    writeManagedTreeState,
+} from "./state.js";
 import type {
     DetectedStoredEnv,
     EnvName,
+    ProjectContext,
     PathKind,
     SwitchResult,
     TransferCounts,
@@ -400,6 +405,47 @@ async function canRestoreCache(
     );
 }
 
+async function isCurrentTreeOutOfDate(
+    context: SwitchContext,
+    project: ProjectContext,
+    dirPath: string,
+): Promise<boolean> {
+    if (!project.installInputsMatchLockfile) {
+        return true;
+    }
+
+    return (
+        (await getManagedTreeSyncStatus(
+            dirPath,
+            context.currentEnv,
+            project,
+        )) === "stale"
+    );
+}
+
+function logOutOfDateTree(
+    context: SwitchContext,
+    project: ProjectContext,
+    targetPath: string,
+): void {
+    if (!project.installInputsMatchLockfile) {
+        context.logger.verbose(
+            `${formatPath(
+                context,
+                targetPath,
+            )} does not match the current package.json and package-lock.json dependency inputs. A fresh ${context.currentEnv} install is needed.`,
+        );
+        return;
+    }
+
+    context.logger.verbose(
+        `${formatPath(
+            context,
+            targetPath,
+        )} was prepared for ${context.currentEnv}, but its saved dependency state does not match the current project files. A fresh ${context.currentEnv} install is needed.`,
+    );
+}
+
 async function transferPath(
     context: SwitchContext,
     sourcePath: string,
@@ -600,9 +646,21 @@ async function restoreCachedNodeModules(
     }
 }
 
+export async function stampActiveNodeModules(
+    rootDir: string,
+    envName: EnvName,
+    project: ProjectContext,
+): Promise<void> {
+    const activeDirPath = getActiveDir(rootDir);
+
+    await writeMarkerEnv(activeDirPath, envName);
+    await writeManagedTreeState(activeDirPath, envName, project);
+}
+
 export async function switchNodeModules(
     rootDir: string,
     logger: Logger,
+    project: ProjectContext,
 ): Promise<SwitchResult> {
     const currentEnv = detectCurrentEnv();
     const oppositeEnv = getOppositeEnv(currentEnv);
@@ -662,7 +720,17 @@ export async function switchNodeModules(
                 `Restored ${path.basename(context.currentCacheDirPath)} into ${ACTIVE_DIR_NAME}.`,
             );
 
-            return { currentEnv, needsInstall: false };
+            const needsInstall = await isCurrentTreeOutOfDate(
+                context,
+                project,
+                context.activeDirPath,
+            );
+
+            if (needsInstall) {
+                logOutOfDateTree(context, project, context.activeDirPath);
+            }
+
+            return { currentEnv, needsInstall };
         }
 
         logger.verbose(
@@ -684,12 +752,20 @@ export async function switchNodeModules(
         const activeDirIsEmpty = await isDirectoryEffectivelyEmpty(
             context.activeDirPath,
         );
+        const activeTreeSyncStatus = await getManagedTreeSyncStatus(
+            context.activeDirPath,
+            currentEnv,
+            project,
+        );
         const brokenBinSymlinkPath = await findBrokenBinSymlink(
             context.activeDirPath,
         );
 
         if (
-            (activeDirIsEmpty || brokenBinSymlinkPath !== null) &&
+            (
+                brokenBinSymlinkPath !== null ||
+                (activeDirIsEmpty && activeTreeSyncStatus !== "current")
+            ) &&
             (await canRestoreCache(
                 context,
                 context.currentCacheDirPath,
@@ -720,7 +796,17 @@ export async function switchNodeModules(
                 `Restored ${currentEnv} modules into ${ACTIVE_DIR_NAME}.`,
             );
 
-            return { currentEnv, needsInstall: false };
+            const needsInstall = await isCurrentTreeOutOfDate(
+                context,
+                project,
+                context.activeDirPath,
+            );
+
+            if (needsInstall) {
+                logOutOfDateTree(context, project, context.activeDirPath);
+            }
+
+            return { currentEnv, needsInstall };
         }
 
         if (activeState.source !== "marker") {
@@ -734,6 +820,13 @@ export async function switchNodeModules(
         }
 
         if (activeDirIsEmpty) {
+            if (activeTreeSyncStatus === "current") {
+                logger.verbose(
+                    `${ACTIVE_DIR_NAME} matches ${currentEnv} and its saved dependency state is current.`,
+                );
+                return { currentEnv, needsInstall: false };
+            }
+
             logger.verbose(
                 `${ACTIVE_DIR_NAME} matches ${currentEnv}, but it is effectively empty and no ${path.basename(
                     context.currentCacheDirPath,
@@ -751,6 +844,17 @@ export async function switchNodeModules(
                     context.currentCacheDirPath,
                 )} cache is available. A fresh ${currentEnv} install is needed.`,
             );
+            return { currentEnv, needsInstall: true };
+        }
+
+        const needsInstall = await isCurrentTreeOutOfDate(
+            context,
+            project,
+            context.activeDirPath,
+        );
+
+        if (needsInstall) {
+            logOutOfDateTree(context, project, context.activeDirPath);
             return { currentEnv, needsInstall: true };
         }
 
@@ -788,7 +892,17 @@ export async function switchNodeModules(
                 `Restored ${currentEnv} modules into ${ACTIVE_DIR_NAME}.`,
             );
 
-            return { currentEnv, needsInstall: false };
+            const needsInstall = await isCurrentTreeOutOfDate(
+                context,
+                project,
+                context.activeDirPath,
+            );
+
+            if (needsInstall) {
+                logOutOfDateTree(context, project, context.activeDirPath);
+            }
+
+            return { currentEnv, needsInstall };
         }
 
         if (hasCurrentCache) {
@@ -805,6 +919,11 @@ export async function switchNodeModules(
         logger.verbose(
             `Stamped ${ACTIVE_DIR_NAME} as ${currentEnv}; existing folder had no reliable environment marker.`,
         );
+
+        if (!project.installInputsMatchLockfile) {
+            logOutOfDateTree(context, project, context.activeDirPath);
+            return { currentEnv, needsInstall: true };
+        }
 
         return { currentEnv, needsInstall: activeDirIsEmpty && !hasCurrentCache };
     }
@@ -845,7 +964,17 @@ export async function switchNodeModules(
         );
 
         logger.verbose(`Restored ${currentEnv} modules into ${ACTIVE_DIR_NAME}.`);
-        return { currentEnv, needsInstall: false };
+        const needsInstall = await isCurrentTreeOutOfDate(
+            context,
+            project,
+            context.activeDirPath,
+        );
+
+        if (needsInstall) {
+            logOutOfDateTree(context, project, context.activeDirPath);
+        }
+
+        return { currentEnv, needsInstall };
     }
 
     logger.verbose(

@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
 
-import { INSTALL_COMMAND_NAMES } from "./constants.js";
+import {
+    INSTALL_COMMAND_NAMES,
+    STATEFUL_NPM_COMMAND_NAMES,
+} from "./constants.js";
 import { hasErrorCode } from "./helpers.js";
 import type { Logger } from "./logger.js";
 
@@ -23,6 +26,11 @@ function getNpmInvocation(args: string[]): { args: string[]; command: string } {
 export function isInstallLikeCommand(args: string[]): boolean {
     const [firstArg] = args;
     return firstArg !== undefined && INSTALL_COMMAND_NAMES.has(firstArg);
+}
+
+export function shouldStampAfterNpmCommand(args: string[]): boolean {
+    const [firstArg] = args;
+    return firstArg !== undefined && STATEFUL_NPM_COMMAND_NAMES.has(firstArg);
 }
 
 export async function runNpm(

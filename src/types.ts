@@ -14,6 +14,19 @@ export interface TransferCounts {
     movedCount: number;
 }
 
+export interface ProjectFingerprint {
+    installInputsHash: string;
+    lockfileHash: string;
+}
+
+export interface ProjectContext {
+    fingerprint: ProjectFingerprint;
+    installInputsMatchLockfile: boolean;
+    rootDir: string;
+}
+
+export type ManagedTreeSyncStatus = "current" | "stale" | "unknown";
+
 export interface SwitchResult {
     currentEnv: EnvName;
     needsInstall: boolean;

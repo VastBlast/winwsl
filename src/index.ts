@@ -3,9 +3,13 @@
 import { createRequire } from "node:module";
 
 import { formatError, createLogger } from "./logger.js";
-import { switchNodeModules } from "./node-modules.js";
-import { isInstallLikeCommand, runNpm } from "./npm.js";
-import { validateProjectRoot } from "./project.js";
+import { stampActiveNodeModules, switchNodeModules } from "./node-modules.js";
+import {
+    isInstallLikeCommand,
+    runNpm,
+    shouldStampAfterNpmCommand,
+} from "./npm.js";
+import { loadProjectContext } from "./project.js";
 
 interface ParsedArgs {
     forwardedArgs: string[];
@@ -86,6 +90,10 @@ function getVersion(): string {
 
 async function main(): Promise<number> {
     const parsedArgs = parseCliArgs(process.argv.slice(2));
+    const isForwardedInstallCommand = isInstallLikeCommand(parsedArgs.forwardedArgs);
+    const shouldStampForwardedCommand = shouldStampAfterNpmCommand(
+        parsedArgs.forwardedArgs,
+    );
 
     if (parsedArgs.showHelp) {
         console.log(renderHelp());
@@ -99,17 +107,15 @@ async function main(): Promise<number> {
 
     const logger = createLogger(parsedArgs.verbose);
     const rootDir = process.cwd();
-
-    await validateProjectRoot(rootDir);
-
-    const switchResult = await switchNodeModules(rootDir, logger);
+    let project = await loadProjectContext(rootDir);
+    const switchResult = await switchNodeModules(rootDir, logger, project);
 
     if (
         switchResult.needsInstall &&
-        !isInstallLikeCommand(parsedArgs.forwardedArgs)
+        !isForwardedInstallCommand
     ) {
         logger.verbose(
-            `No ${switchResult.currentEnv} dependencies are available, so npm install will be run first.`,
+            `The ${switchResult.currentEnv} dependency tree needs to be refreshed, so npm install will be run first.`,
         );
 
         const installExitCode = await runNpm(["install"], logger);
@@ -117,13 +123,25 @@ async function main(): Promise<number> {
         if (installExitCode !== 0) {
             return installExitCode;
         }
+
+        project = await loadProjectContext(rootDir);
+        await stampActiveNodeModules(rootDir, switchResult.currentEnv, project);
     }
 
     if (parsedArgs.forwardedArgs.length === 0) {
         return 0;
     }
 
-    return await runNpm(parsedArgs.forwardedArgs, logger);
+    const forwardedExitCode = await runNpm(parsedArgs.forwardedArgs, logger);
+
+    if (forwardedExitCode !== 0 || !shouldStampForwardedCommand) {
+        return forwardedExitCode;
+    }
+
+    project = await loadProjectContext(rootDir);
+    await stampActiveNodeModules(rootDir, switchResult.currentEnv, project);
+
+    return forwardedExitCode;
 }
 
 try {

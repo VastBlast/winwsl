@@ -25,6 +25,8 @@ By default it stays quiet unless something fails. Use `--verbose` to see swap an
 winwsl --verbose
 ```
 
+Run `install` and `ci` through `winwsl` so it can track when one environment's cache is older than the current `package.json` and `package-lock.json`.
+
 If you need to pass npm flags that collide with `winwsl` flags, insert `--` first:
 
 ```bash

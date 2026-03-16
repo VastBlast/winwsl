@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -6,11 +7,26 @@ import {
     isPlainObject,
     readNonEmptyString,
 } from "./helpers.js";
+import type { ProjectContext } from "./types.js";
+
+const INSTALL_RELEVANT_PACKAGE_JSON_KEYS = [
+    "bundleDependencies",
+    "bundledDependencies",
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "overrides",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "workspaces",
+] as const;
+
+type JsonObject = Record<string, unknown>;
 
 async function readJsonObject(
     filePath: string,
     label: string,
-): Promise<Record<string, unknown>> {
+): Promise<JsonObject> {
     let rawValue: string;
 
     try {
@@ -40,15 +56,96 @@ async function readJsonObject(
     return parsedValue;
 }
 
-export async function validateProjectRoot(rootDir: string): Promise<void> {
-    const packageJsonPath = path.join(rootDir, "package.json");
-    const packageLockPath = path.join(rootDir, "package-lock.json");
+function normalizeForHash(value: unknown): unknown {
+    if (Array.isArray(value)) {
+        return value.map((entry) => normalizeForHash(entry));
+    }
 
-    const [packageJson, packageLock] = await Promise.all([
-        readJsonObject(packageJsonPath, "package.json"),
-        readJsonObject(packageLockPath, "package-lock.json"),
-    ]);
+    if (!isPlainObject(value)) {
+        return value;
+    }
 
+    return Object.fromEntries(
+        Object.entries(value)
+            .sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey))
+            .map(([key, entryValue]) => [key, normalizeForHash(entryValue)]),
+    );
+}
+
+function hashJson(value: unknown): string {
+    return createHash("sha256")
+        .update(JSON.stringify(normalizeForHash(value)))
+        .digest("hex");
+}
+
+function getInstallRelevantPackageJsonFields(packageJson: JsonObject): JsonObject {
+    const installInputs: JsonObject = {};
+
+    for (const key of INSTALL_RELEVANT_PACKAGE_JSON_KEYS) {
+        const value = packageJson[key];
+
+        if (value !== undefined) {
+            installInputs[key] = value;
+        }
+    }
+
+    return installInputs;
+}
+
+function getInstallRelevantLockfileData(packageLock: JsonObject): JsonObject {
+    const lockfileData: JsonObject = {
+        lockfileVersion: packageLock.lockfileVersion,
+    };
+
+    if (isPlainObject(packageLock.dependencies)) {
+        lockfileData.dependencies = packageLock.dependencies;
+    }
+
+    if (!isPlainObject(packageLock.packages)) {
+        return lockfileData;
+    }
+
+    const packages: JsonObject = {};
+
+    for (const [packagePath, packageData] of Object.entries(packageLock.packages)) {
+        if (!isPlainObject(packageData)) {
+            packages[packagePath] = packageData;
+            continue;
+        }
+
+        packages[packagePath] =
+            packagePath === ""
+                ? getInstallRelevantPackageJsonFields(packageData)
+                : packageData;
+    }
+
+    lockfileData.packages = packages;
+    return lockfileData;
+}
+
+function getRootPackageLockEntry(packageLock: JsonObject): JsonObject | null {
+    const packageEntries = isPlainObject(packageLock.packages)
+        ? packageLock.packages
+        : null;
+    const rootPackage = packageEntries?.[""];
+
+    if (rootPackage === undefined) {
+        return null;
+    }
+
+    if (!isPlainObject(rootPackage)) {
+        throw new Error(
+            "package-lock.json has an invalid root entry in packages[\"\"].",
+        );
+    }
+
+    return rootPackage;
+}
+
+function validateProjectFiles(
+    packageJson: JsonObject,
+    packageLock: JsonObject,
+): void {
     const packageLockVersion = packageLock.lockfileVersion;
 
     if (
@@ -83,28 +180,50 @@ export async function validateProjectRoot(rootDir: string): Promise<void> {
         );
     }
 
-    const packageEntries = isPlainObject(packageLock.packages)
-        ? packageLock.packages
-        : null;
-    const rootPackage = packageEntries?.[""];
+    const rootPackage = getRootPackageLockEntry(packageLock);
 
-    if (rootPackage !== undefined && !isPlainObject(rootPackage)) {
+    if (rootPackage === null) {
+        return;
+    }
+
+    const rootPackageName = readNonEmptyString(rootPackage, "name");
+
+    if (
+        packageName !== null &&
+        rootPackageName !== null &&
+        packageName !== rootPackageName
+    ) {
         throw new Error(
-            "package-lock.json has an invalid root entry in packages[\"\"].",
+            "package.json and package-lock.json packages[\"\"] refer to different package names.",
         );
     }
+}
 
-    if (isPlainObject(rootPackage)) {
-        const rootPackageName = readNonEmptyString(rootPackage, "name");
+export async function loadProjectContext(rootDir: string): Promise<ProjectContext> {
+    const packageJsonPath = path.join(rootDir, "package.json");
+    const packageLockPath = path.join(rootDir, "package-lock.json");
 
-        if (
-            packageName !== null &&
-            rootPackageName !== null &&
-            packageName !== rootPackageName
-        ) {
-            throw new Error(
-                "package.json and package-lock.json packages[\"\"] refer to different package names.",
-            );
-        }
-    }
+    const [packageJson, packageLock] = await Promise.all([
+        readJsonObject(packageJsonPath, "package.json"),
+        readJsonObject(packageLockPath, "package-lock.json"),
+    ]);
+
+    validateProjectFiles(packageJson, packageLock);
+
+    const installInputs = getInstallRelevantPackageJsonFields(packageJson);
+    const installInputsHash = hashJson(installInputs);
+    const lockfileData = getInstallRelevantLockfileData(packageLock);
+    const rootLockfileInputs = getRootPackageLockEntry(packageLock);
+
+    return {
+        fingerprint: {
+            installInputsHash,
+            lockfileHash: hashJson(lockfileData),
+        },
+        installInputsMatchLockfile:
+            rootLockfileInputs === null ||
+            installInputsHash ===
+                hashJson(getInstallRelevantPackageJsonFields(rootLockfileInputs)),
+        rootDir,
+    };
 }
