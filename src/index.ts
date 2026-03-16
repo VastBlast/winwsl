@@ -118,13 +118,14 @@ async function main(): Promise<number> {
         switchResult.needsInstall &&
         !isForwardedInstallCommand
     ) {
-        logger.verbose(
+        logger.info(
             `The ${switchResult.currentEnv} dependency tree needs to be refreshed, so npm install will be run first.`,
         );
 
         const installExitCode = await runNpm(["install"], logger);
 
         if (installExitCode !== 0) {
+            logger.error(`npm install exited with code ${installExitCode}.`);
             return installExitCode;
         }
 
@@ -148,7 +149,14 @@ async function main(): Promise<number> {
 
     const forwardedExitCode = await runNpm(parsedArgs.forwardedArgs, logger);
 
-    if (forwardedExitCode !== 0 || postNpmStateAction === "ignore") {
+    if (forwardedExitCode !== 0) {
+        logger.error(
+            `npm ${parsedArgs.forwardedArgs[0]} exited with code ${forwardedExitCode}.`,
+        );
+        return forwardedExitCode;
+    }
+
+    if (postNpmStateAction === "ignore") {
         return forwardedExitCode;
     }
 

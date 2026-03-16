@@ -636,6 +636,9 @@ async function saveActiveNodeModules(
 
     await removeDirBestEffort(cacheDirPath);
     await rename(stagingDirPath, cacheDirPath);
+    context.logger.info(
+        `Saved ${envName} dependencies to ${formatPath(context, cacheDirPath)}.`,
+    );
 }
 
 async function restoreCachedNodeModules(
@@ -680,6 +683,12 @@ async function restoreCachedNodeModules(
     );
 
     await writeMarkerEnv(activeDirPath, envName);
+    context.logger.info(
+        `Restored ${envName} dependencies from ${formatPath(
+            context,
+            cacheDirPath,
+        )}.`,
+    );
     logTransferCounts(context, transferCounts, activeDirPath);
 
     if (await isDirectoryPath(cacheDirPath)) {
@@ -713,6 +722,9 @@ async function prepareActiveDirForFreshInstall(
     }
 
     await writeMarkerEnv(context.activeDirPath, context.currentEnv);
+    context.logger.info(
+        `Prepared ${ACTIVE_DIR_NAME} for a fresh ${context.currentEnv} install.`,
+    );
     context.logger.verbose(
         `Left ${ACTIVE_DIR_NAME} ready for a fresh ${context.currentEnv} install.`,
     );
@@ -881,6 +893,9 @@ export async function switchNodeModules(
                 context.currentCacheDirPath,
             )} folder was found. A fresh ${currentEnv} install is needed.`,
         );
+        logger.info(
+            `No usable ${currentEnv} dependency tree was found in this project.`,
+        );
 
         return { currentEnv, needsInstall: true };
     }
@@ -950,6 +965,7 @@ export async function switchNodeModules(
                 logger.verbose(
                     `${ACTIVE_DIR_NAME} matches ${currentEnv} and its saved dependency state is current.`,
                 );
+                logger.info(`Using existing ${currentEnv} dependencies.`);
                 return { currentEnv, needsInstall: false };
             }
 
@@ -985,6 +1001,7 @@ export async function switchNodeModules(
         }
 
         logger.verbose(`${ACTIVE_DIR_NAME} already matches ${currentEnv}.`);
+        logger.info(`Using existing ${currentEnv} dependencies.`);
         return { currentEnv, needsInstall: false };
     }
 

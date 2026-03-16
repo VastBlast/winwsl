@@ -1,6 +1,6 @@
 {
   "name": "winwsl",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Keep separate node_modules trees for Windows and WSL in the same project.",
   "bin": {
     "winwsl": "./dist/index.mjs"
